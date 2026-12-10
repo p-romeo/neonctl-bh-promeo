@@ -20,6 +20,16 @@ import type { Connection } from '../types/connection.js';
 
 const LIMIT = 1000;
 
+/** How a catalog result cell must be rendered before it reaches the editor. */
+export type CatalogCandidateKind = 'sql-fragment' | 'identifier';
+
+/** Remote completion text with its origin and rendering contract intact. */
+export type CatalogCandidate = {
+  text: string;
+  origin: 'catalog';
+  kind: CatalogCandidateKind;
+};
+
 /** Tables (incl. partitioned tables). */
 export const Query_for_list_of_tables = `
   SELECT pg_catalog.quote_ident(c.relname)
@@ -505,31 +515,72 @@ export const Query_for_list_of_timezone_names_quoted_in = `
 `;
 
 /**
- * Run one of the templates above against a connection and return the
- * single-column results as a string array. Empty array on any error so the
- * completer degrades gracefully — a flaky catalog query shouldn't crash the
- * REPL.
+ * Run one of the templates above against a connection and return typed
+ * single-column candidates. Empty array on any error so the completer
+ * degrades gracefully — a flaky catalog query shouldn't crash the REPL.
  *
  * `pattern` is the user's partial input; we append `%` automatically.
+ *
+ * A query result is remote input even when the query asks PostgreSQL to quote
+ * it. Reject control characters immediately and retain origin/type metadata
+ * so the completer can check command boundaries in the full editor context.
+ * Queries returning a raw identifier must opt in to client-side identifier
+ * quoting via `kind`.
  */
 export const runCatalogQuery = async (
   conn: Connection,
   sql: string,
   pattern: string,
   extraParams: string[] = [],
-): Promise<string[]> => {
+  kind: CatalogCandidateKind = 'sql-fragment',
+): Promise<CatalogCandidate[]> => {
   try {
     const likePattern = pattern + '%';
     const params =
       extraParams.length > 0 ? [...extraParams, likePattern] : [likePattern];
     const rs = await conn.query(sql, params);
-    const out: string[] = [];
+    const out: CatalogCandidate[] = [];
     for (const row of rs.rows) {
       const v = row[0];
-      if (typeof v === 'string') out.push(v);
+      if (typeof v !== 'string') continue;
+      const candidate = renderCatalogCandidate(v, kind);
+      if (hasUnsafeControlCharacter(candidate)) continue;
+      out.push({ text: candidate, origin: 'catalog', kind });
     }
     return out;
   } catch {
     return [];
   }
+};
+
+/** Render typed remote data into the SQL text expected by the editor. */
+const renderCatalogCandidate = (
+  value: string,
+  kind: CatalogCandidateKind,
+): string => {
+  if (kind === 'identifier') {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+};
+
+/**
+ * Reject characters that can alter line structure or terminal state. The
+ * final completer checks backslashes against the surrounding scanner state.
+ */
+const hasUnsafeControlCharacter = (candidate: string): boolean => {
+  for (let i = 0; i < candidate.length; i++) {
+    const code = candidate.charCodeAt(i);
+
+    if (
+      code <= 0x1f ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 };

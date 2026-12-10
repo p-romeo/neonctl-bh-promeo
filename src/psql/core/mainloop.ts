@@ -42,7 +42,7 @@ import type { REPLContext, IfState } from '../types/repl.js';
 import type { ScanState, SlashArgMode } from '../types/scanner.js';
 
 import { initialScanState } from '../types/scanner.js';
-import { scanSql } from '../scanner/sql.js';
+import { scanSql, type SlashCmdModeLookup } from '../scanner/sql.js';
 import { scanSlashArgs } from '../scanner/slash.js';
 import { renderPromptByName, type PromptContext } from './prompt.js';
 import {
@@ -221,6 +221,8 @@ const viModeOption = (raw: string | undefined): 'emacs' | 'vi' => {
  */
 type LineReaderOptions = {
   getQueryBuf?: () => string;
+  getScanState?: () => ScanState;
+  slashCmdMode?: SlashCmdModeLookup;
 };
 
 const makeEditorLineReader = async (
@@ -251,6 +253,8 @@ const makeEditorLineReader = async (
     completer: psqlCompleter({
       settings: ctx.settings,
       getQueryBuf: opts.getQueryBuf,
+      getScanState: opts.getScanState,
+      slashCmdMode: opts.slashCmdMode,
     }),
     mode: initialMode,
   });
@@ -871,9 +875,25 @@ export const runMainLoop = async (ctx: REPLContext): Promise<number> => {
   // (resetBuf, after dispatch); the closure stays valid because it captures
   // the binding, not a snapshot.
   let queryBuf = '';
-  const reader = await makeLineReader(ctx, { getQueryBuf: () => queryBuf });
-
   let scanState: ScanState = initialScanState();
+
+  // Resolve the same argument-mode hints for completion validation and the
+  // main scanner so both agree on whether an internal backslash is data or a
+  // second command boundary.
+  const slashCmdMode: SlashCmdModeLookup = (cmdName) => {
+    const spec = ctx.registry.lookup(cmdName);
+    if (!spec) return undefined;
+    if (spec.argMode === 'whole-line') return 'whole-line';
+    if (cmdName === 'w' || cmdName === 'o') return 'filepipe';
+    return undefined;
+  };
+
+  const reader = await makeLineReader(ctx, {
+    getQueryBuf: () => queryBuf,
+    getScanState: () => scanState,
+    slashCmdMode,
+  });
+
   let stmtLineNumber = 1;
   let successResult = EXIT_SUCCESS;
   let exitRequested = false;
@@ -945,29 +965,6 @@ export const runMainLoop = async (ctx: REPLContext): Promise<number> => {
   // `makeBackslashContext`, so this lookup only fires inside scanSql.
   const sqlVarLookup = (name: string): string | undefined =>
     ctx.settings.vars.get(name);
-
-  // Resolves a backslash-command's argument-mode hint so scanSql can
-  // consume the rest of the line correctly for whole-line / filepipe
-  // commands. Upstream's psqlscanslash.l flips between `<xslasharg>` and
-  // `<xslashwholeline>` based on the same hint — without it, the SQL
-  // scanner would terminate a `\!` or `\sf` arg at the next `\` (e.g.
-  // `\! whole_line \endif` would split into `\!` + `\endif`).
-  const slashCmdMode = (
-    cmdName: string,
-  ): 'normal' | 'whole-line' | 'filepipe' | undefined => {
-    const spec = ctx.registry.lookup(cmdName);
-    if (!spec) return undefined;
-    if (spec.argMode === 'whole-line') return 'whole-line';
-    // Backslash registry currently only distinguishes whole-line vs the
-    // default `lex` mode. Filepipe is signalled per-call via
-    // `nextArg('filepipe')` inside cmd implementations rather than the
-    // spec, so we infer it from a small allow-list of commands that
-    // upstream declares as `OT_FILEPIPE` (`\w` and `\o`). Without this,
-    // `\w |/no/such/file \else` would split off `\else` as a separate
-    // command instead of capturing it as the file's whole-line arg.
-    if (cmdName === 'w' || cmdName === 'o') return 'filepipe';
-    return undefined;
-  };
 
   /**
    * Strip block / line comments cheaply before scanning so a COPY-shaped

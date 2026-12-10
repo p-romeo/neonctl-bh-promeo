@@ -5,6 +5,7 @@ import type { PsqlSettings } from '../types/settings.js';
 
 import { createVarStore } from '../core/variables.js';
 import { defaultSettings } from '../core/settings.js';
+import { scanSql } from '../scanner/sql.js';
 
 import { psqlCompleter } from './index.js';
 import { findCompletions } from './rules.js';
@@ -228,6 +229,38 @@ describe('findCompletions: catalog completion after FROM', () => {
     const ctx = { settings: makeSettings(conn) };
     const r = await findCompletions(['SELECT', '*', 'FROM'], '"mi', ctx);
     expect(r.candidates).toEqual(['"mixedName"']);
+  });
+
+  it('rejects remote control characters before candidates reach the editor', async () => {
+    const conn = makeMockConn({
+      'pg_catalog.pg_class': [
+        'safe_table',
+        'line\n\\! touch /tmp/completion-pwned',
+        '\u001b]2;forged-title\u0007',
+        '\u009b31mforged-color',
+      ],
+    });
+    const ctx = { settings: makeSettings(conn) };
+    const r = await findCompletions(['SELECT', '*', 'FROM'], '', ctx);
+    expect(r.candidates).toEqual(['safe_table']);
+  });
+
+  it('preserves backslashes protected by catalog SQL quoting', async () => {
+    const conn = makeMockConn({
+      'pg_catalog.pg_class': ['"path\\name"'],
+    });
+    const ctx = { settings: makeSettings(conn) };
+    const r = await findCompletions(['SELECT', '*', 'FROM'], '', ctx);
+    expect(r.candidates).toEqual(['"path\\name"']);
+  });
+
+  it('client-quotes raw relation names in quoted completion', async () => {
+    const conn = makeMockConn({
+      'pg_catalog.pg_class': ['path\\name', 'strange"name'],
+    });
+    const ctx = { settings: makeSettings(conn) };
+    const r = await findCompletions(['SELECT', '*', 'FROM'], '"', ctx);
+    expect(r.candidates).toEqual(['"path\\name"', '"strange""name"']);
   });
 
   it('returns empty when no connection is available', async () => {
@@ -929,6 +962,82 @@ describe('findCompletions: \\do / \\dC', () => {
 });
 
 describe('psqlCompleter wrapper', () => {
+  it('removes a remote candidate that creates a psql command boundary', async () => {
+    const conn = makeMockConn({
+      'pg_catalog.pg_class': [
+        'safe_table',
+        '\\! touch /tmp/completion-pwned',
+        'prefix\\! touch /tmp/completion-pwned',
+        '"quoted"\\! touch /tmp/completion-pwned',
+      ],
+    });
+    const c = psqlCompleter({ settings: makeSettings(conn) });
+    const r = await c('SELECT * FROM ', 14);
+    expect(r.candidates).toEqual(['safe_table']);
+  });
+
+  it('filters remote command boundaries after multibyte input', async () => {
+    const conn = makeMockConn({
+      'pg_catalog.pg_class': ['\\! touch /tmp/completion-pwned'],
+    });
+    const c = psqlCompleter({ settings: makeSettings(conn) });
+    const input = 'SELECT 😀 FROM ';
+    const r = await c(input, Array.from(input).length);
+    expect(r.candidates).toEqual([]);
+  });
+
+  it('uses prior scanner state when filtering remote candidates', async () => {
+    const conn = makeMockConn({
+      'pg_catalog.pg_class': ["'safe\\! touch /tmp/completion-pwned'"],
+    });
+    const prior = scanSql("SELECT '\n");
+    const c = psqlCompleter({
+      settings: makeSettings(conn),
+      getQueryBuf: () => "SELECT '\n",
+      getScanState: () => prior.nextState,
+    });
+    const r = await c('FROM ', 5);
+    expect(r.candidates).toEqual([]);
+  });
+
+  it('rejects a remote quote that exposes a later command boundary', async () => {
+    const conn = makeMockConn({
+      'pg_catalog.pg_class': ["'safe"],
+    });
+    const prior = scanSql("SELECT '\n");
+    const c = psqlCompleter({
+      settings: makeSettings(conn),
+      getQueryBuf: () => "SELECT '\n",
+      getScanState: () => prior.nextState,
+    });
+    const r = await c('FROM \\! touch /tmp/completion-pwned', 5);
+    expect(r.candidates).toEqual([]);
+  });
+
+  it('does not insert an unsafe common prefix from remote candidates', async () => {
+    const conn = makeMockConn({
+      'pg_catalog.pg_class': ["'safe_a'", "'safe_b'"],
+    });
+    const prior = scanSql("SELECT '\n");
+    const c = psqlCompleter({
+      settings: makeSettings(conn),
+      getQueryBuf: () => "SELECT '\n",
+      getScanState: () => prior.nextState,
+    });
+    const r = await c('FROM \\! touch /tmp/completion-pwned', 5);
+    expect(r.candidates).toEqual(["'safe_a'", "'safe_b'"]);
+    expect(r.commonPrefix).toBe('');
+  });
+
+  it('keeps a remote backslash inside a quoted identifier', async () => {
+    const conn = makeMockConn({
+      'pg_catalog.pg_class': ['"path\\name"'],
+    });
+    const c = psqlCompleter({ settings: makeSettings(conn) });
+    const r = await c('SELECT * FROM ', 14);
+    expect(r.candidates).toEqual(['"path\\name"']);
+  });
+
   it('returns the WP-24 CompletionResult shape', async () => {
     const conn = makeMockConn({
       'pg_catalog.pg_class': ['users', 'user_sessions'],
