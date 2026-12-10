@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import type { BackslashCmdSpec, BackslashContext } from '../types/backslash.js';
 import type { PsqlSettings } from '../types/settings.js';
@@ -17,6 +17,7 @@ import { createVarStore } from '../core/variables.js';
 import { defaultSettings } from '../core/settings.js';
 
 import {
+  PIPE_SPAWNER,
   WATCH_TEST_CONTROLLER,
   cmdG,
   cmdGdesc,
@@ -34,6 +35,8 @@ import {
   reset as resetInputQueue,
   size as inputQueueSize,
 } from './inputQueue.js';
+
+const ORIGINAL_PIPE_SPAWNER = PIPE_SPAWNER.current;
 
 // ---------------------------------------------------------------------------
 // Mock context factory — naive whitespace tokenisation with single-quote
@@ -119,6 +122,7 @@ afterEach(() => {
   process.stdout.write = stdoutOrig;
   process.stderr.write = stderrOrig;
   resetInputQueue();
+  PIPE_SPAWNER.current = ORIGINAL_PIPE_SPAWNER;
   WATCH_TEST_CONTROLLER.ref = null;
   if (priorPager !== undefined) process.env.PAGER = priorPager;
   else delete process.env.PAGER;
@@ -250,9 +254,8 @@ describe('\\w / \\write', () => {
   test('pipe form `\\w |cmd` writes through sh -c', async () => {
     const s = makeSettings();
     const sink = tmpFile();
-    // Quote-escape via single-quoted arg so the mock scanner reads as one
-    // token; the leading `|` puts openWriter into pipe mode.
-    const arg = `'|cat > ${sink}'`;
+    // A literal leading `|` selects pipe mode and slurps the command tail.
+    const arg = `|cat > ${sink}`;
     const ctx = makeMockCtx('w', arg, s, 'hello world\n');
     const r = await run(cmdWrite, ctx);
     expect(r.status).toBe('ok');
@@ -268,13 +271,9 @@ describe('\\w / \\write', () => {
     // `child process exited with exit code 1`. The leading `|` is part
     // of `fname` in upstream — we keep it verbatim so the conformance
     // diff is empty.
-    const ctx = makeMockCtx('w', `'|false'`, s, 'select 1');
+    const ctx = makeMockCtx('w', '|false', s, 'select 1');
     const r = await run(cmdWrite, ctx);
     expect(r.status).toBe('error');
-    // The mock scanner above keeps the `|` glued to `false` because it
-    // strips the surrounding quotes; vanilla psql preserves the literal
-    // arg the user typed (`| false`). Match on the trailing portion to
-    // stay tolerant of either spelling.
     expect(stderr()).toMatch(
       /^\|\s?false: child process exited with exit code 1\n$/,
     );
@@ -291,7 +290,7 @@ describe('\\w / \\write', () => {
     // vanilla psql.
     const ctx = makeMockCtx(
       'w',
-      `'|nonexistent_program_xyz_neonctl'`,
+      '|nonexistent_program_xyz_neonctl',
       s,
       'select 1',
     );
@@ -448,9 +447,7 @@ describe('\\g', () => {
     conn.reply = () => [rs(['name'], [['neon']])];
     const s = makeSettings(conn);
     const sink = tmpFile();
-    // Quote-escape so the mock scanner reads the entire `|cat > sink` as
-    // one filepipe token.
-    const ctx = makeMockCtx('g', `'|cat > ${sink}'`, s, 'select 1');
+    const ctx = makeMockCtx('g', `|cat > ${sink}`, s, 'select 1');
     const r = await run(cmdG, ctx);
     expect(r.status).toBe('reset-buf');
     const written = await fs.readFile(sink, 'utf8');
@@ -467,11 +464,40 @@ describe('\\g', () => {
     // expected to return success with empty stderr. Vanilla psql
     // confirms this: `printf 'SELECT 1 \\g | false\n\\echo after\n' |
     // psql` prints `after` and exits 0.
-    const ctx = makeMockCtx('g', `'|false'`, s, 'select 1');
+    const ctx = makeMockCtx('g', '|false', s, 'select 1');
     const r = await run(cmdG, ctx);
     expect(r.status).toBe('reset-buf');
     expect(stderr()).toBe('');
   });
+
+  test.each([
+    ['\\w', 'w', cmdWrite, ':TARGET'],
+    ['\\o', 'o', cmdOut, ':TARGET'],
+    ['\\g', 'g', cmdG, ':TARGET'],
+    ['\\gx', 'gx', cmdGx, ':TARGET'],
+    ['\\g (options)', 'g', cmdG, '(format=csv) :TARGET'],
+  ] as const)(
+    'variable-expanded leading pipe never spawns for %s',
+    async (_label, name, spec, rawArgs) => {
+      const spawnPipe = vi.fn(() => {
+        throw new Error('expanded filename reached the pipeline sink');
+      });
+      PIPE_SPAWNER.current =
+        spawnPipe as unknown as typeof PIPE_SPAWNER.current;
+
+      const conn = makeMockConn();
+      const s = makeSettings(conn);
+      const target = `|missing-${randomUUID()}/sentinel`;
+      s.vars.set('TARGET', target);
+      const ctx = makeMockCtx(name, rawArgs, s, 'select 1');
+
+      const result = await run(spec, ctx);
+
+      expect(result.status).toBe('error');
+      expect(stderr()).toContain(target);
+      expect(spawnPipe).not.toHaveBeenCalled();
+    },
+  );
 
   test('renders server errors in upstream 3-line shape (not `\\g:`)', async () => {
     const conn = makeMockConn();

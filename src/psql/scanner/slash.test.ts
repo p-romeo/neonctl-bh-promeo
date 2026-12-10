@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { BACKTICK_EXECUTOR, scanSlashArgs } from './slash.js';
+import { BACKTICK_EXECUTOR, scanFilePipeArg, scanSlashArgs } from './slash.js';
 
 const lookup =
   (vars: Record<string, string>) =>
@@ -175,6 +175,26 @@ describe('scanSlashArgs — filepipe mode', () => {
 
   test('| further into the input is not special', () => {
     expect(scanSlashArgs('foo |less', 'filepipe')).toEqual(['foo', '|less']);
+  });
+
+  test('preserves raw pipe syntax as structured intent', () => {
+    expect(scanFilePipeArg('  |less -R')).toEqual({
+      kind: 'pipe',
+      value: '|less -R',
+    });
+  });
+
+  test('variable-expanded leading pipe remains a file target', () => {
+    expect(
+      scanFilePipeArg(':TARGET', lookup({ TARGET: '|sentinel command' })),
+    ).toEqual({ kind: 'file', value: '|sentinel command' });
+  });
+
+  test('quoted leading pipe remains a file target', () => {
+    expect(scanFilePipeArg("'|less -R'")).toEqual({
+      kind: 'file',
+      value: '|less -R',
+    });
   });
 });
 
