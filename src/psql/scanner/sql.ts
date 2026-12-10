@@ -103,6 +103,8 @@ export type ScanResult =
       kind: 'backslash';
       cmd: string;
       rest: string;
+      /** Code-unit offset where the command-introducing backslash begins. */
+      boundaryStart: number;
       /**
        * SQL accumulated before the backslash. Empty when the backslash was at
        * the top of the buffer (the legacy / common case). Non-empty when the
@@ -757,6 +759,7 @@ export const scanSql = (
     // args; the mainloop forwards it into `BackslashContext.queryBuf` and the
     // command's `run()` is free to read or ignore it.
     if (c === '\\') {
+      const boundaryStart = i;
       // Upstream special: `\;` and `\:` are forced into the query buffer (so a
       // user can write `SELECT 1\;` to suppress immediate dispatch). We honour
       // those by emitting just the second char and not breaking.
@@ -903,6 +906,7 @@ export const scanSql = (
         kind: 'backslash',
         cmd,
         rest,
+        boundaryStart,
         sql,
         consumed,
         nextState: cloneState(st),

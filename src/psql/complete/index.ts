@@ -15,17 +15,23 @@
  *   - replaceLength: number     code-points to chop off the buffer before
  *                               inserting `candidates[i]` / commonPrefix
  *
- * Our `findCompletions` returns raw candidate strings; we compute the common
- * prefix here. `replaceLength` is the code-point length of the partial word
- * the cursor was sitting on (`currentWord`), which we already compute in
- * `splitForCompletion` during tokenization.
+ * The rule engine retains catalog origin metadata until this boundary, where
+ * candidates are validated and converted to strings before common-prefix
+ * calculation. `replaceLength` is the code-point length of the partial word
+ * under the cursor (`currentWord`).
  */
 
 import type { Completer, CompletionResult } from '../io/lineEditor/complete.js';
+import type { ScanState } from '../types/scanner.js';
 import type { PsqlSettings } from '../types/settings.js';
+import { scanSql, type SlashCmdModeLookup } from '../scanner/sql.js';
 
 import { splitForCompletion } from './matcher.js';
-import { findCompletions, type CompleteContext } from './rules.js';
+import {
+  completionCandidateText,
+  findCompletionCandidates,
+  type CompleteContext,
+} from './rules.js';
 
 export type PsqlCompleterContext = {
   settings: PsqlSettings;
@@ -41,6 +47,10 @@ export type PsqlCompleterContext = {
    * matching what unit tests typically want.
    */
   getQueryBuf?: () => string;
+  /** Live scanner state for lines already accepted into the query buffer. */
+  getScanState?: () => ScanState;
+  /** Argument-mode lookup used by the main scanner for backslash commands. */
+  slashCmdMode?: SlashCmdModeLookup;
 };
 
 /**
@@ -53,15 +63,19 @@ export const psqlCompleter = (ctx: PsqlCompleterContext): Completer => {
     input: string,
     cursor: number,
   ): Promise<CompletionResult> => {
+    // LineBuffer exposes a code-point cursor; string slicing uses UTF-16 code
+    // units. Convert once so tokenization and contextual validation inspect
+    // the same insertion point that the editor will mutate.
+    const cursorOffset = Array.from(input).slice(0, cursor).join('').length;
     const { prevWords, currentWord, replaceLength } = splitForCompletion(
       input,
-      cursor,
+      cursorOffset,
     );
     const ruleCtx: CompleteContext = {
       settings: ctx.settings,
       queryBuf: ctx.getQueryBuf?.() ?? '',
     };
-    const { candidates } = await findCompletions(
+    const { candidates } = await findCompletionCandidates(
       prevWords,
       currentWord,
       ruleCtx,
@@ -70,7 +84,23 @@ export const psqlCompleter = (ctx: PsqlCompleterContext): Completer => {
     // De-duplicate while preserving order.
     const seen = new Set<string>();
     const deduped: string[] = [];
-    for (const c of candidates) {
+    let hasCatalogCandidate = false;
+    for (const candidate of candidates) {
+      const c = completionCandidateText(candidate);
+      if (
+        typeof candidate !== 'string' &&
+        introducesCommandBoundary(
+          input,
+          cursorOffset,
+          currentWord,
+          candidate.text,
+          ctx.getScanState?.(),
+          ctx.slashCmdMode,
+        )
+      ) {
+        continue;
+      }
+      if (typeof candidate !== 'string') hasCatalogCandidate = true;
       if (!seen.has(c)) {
         seen.add(c);
         deduped.push(c);
@@ -86,7 +116,21 @@ export const psqlCompleter = (ctx: PsqlCompleterContext): Completer => {
       return 0;
     });
 
-    const commonPrefix = longestCommonPrefix(deduped, currentWord);
+    let commonPrefix = longestCommonPrefix(deduped, currentWord);
+    if (
+      hasCatalogCandidate &&
+      commonPrefix !== currentWord &&
+      introducesCommandBoundary(
+        input,
+        cursorOffset,
+        currentWord,
+        commonPrefix,
+        ctx.getScanState?.(),
+        ctx.slashCmdMode,
+      )
+    ) {
+      commonPrefix = currentWord;
+    }
 
     return {
       candidates: deduped,
@@ -95,6 +139,81 @@ export const psqlCompleter = (ctx: PsqlCompleterContext): Completer => {
     };
   };
   return completer;
+};
+
+/**
+ * Check a remote candidate in the exact scanner context where the editor
+ * would insert it. This catches quote-state changes across submitted lines,
+ * while retaining backslashes that remain inside SQL quotes or identifiers.
+ */
+const introducesCommandBoundary = (
+  input: string,
+  cursor: number,
+  currentWord: string,
+  candidateText: string,
+  initialState: ScanState | undefined,
+  slashCmdMode: SlashCmdModeLookup | undefined,
+): boolean => {
+  const head = input.slice(0, cursor);
+  const replacementStart = head.length - currentWord.length;
+  const completed =
+    head.slice(0, replacementStart) + candidateText + input.slice(cursor);
+  const candidateEnd = replacementStart + candidateText.length;
+  const lengthDelta = candidateText.length - currentWord.length;
+
+  const originalBoundaries = commandBoundaryOffsets(
+    input,
+    initialState,
+    slashCmdMode,
+  );
+  const completedBoundaries = commandBoundaryOffsets(
+    completed,
+    initialState,
+    slashCmdMode,
+  );
+  if (originalBoundaries === null || completedBoundaries === null) return true;
+
+  for (const boundary of completedBoundaries) {
+    if (boundary < replacementStart) continue;
+    if (boundary < candidateEnd) return true;
+
+    const originalBoundary = boundary - lengthDelta;
+    if (!originalBoundaries.has(originalBoundary)) return true;
+  }
+
+  return false;
+};
+
+/** Collect every psql command boundary while preserving scanner state. */
+const commandBoundaryOffsets = (
+  input: string,
+  initialState: ScanState | undefined,
+  slashCmdMode: SlashCmdModeLookup | undefined,
+): Set<number> | null => {
+  const boundaries = new Set<number>();
+
+  let remaining = input;
+  let consumedTotal = 0;
+  let state = initialState;
+
+  while (remaining.length > 0) {
+    const result = scanSql(remaining, state, undefined, slashCmdMode);
+
+    if (result.kind === 'backslash') {
+      boundaries.add(consumedTotal + result.boundaryStart);
+    }
+
+    if (result.kind !== 'semicolon' && result.kind !== 'backslash') {
+      return boundaries;
+    }
+    if (result.consumed <= 0) return null;
+
+    consumedTotal += result.consumed;
+    remaining = remaining.slice(result.consumed);
+    state = result.nextState;
+  }
+
+  return boundaries;
 };
 
 // ---------------------------------------------------------------------------

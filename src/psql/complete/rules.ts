@@ -103,6 +103,7 @@ import type { PsqlSettings } from '../types/settings.js';
 import { completeFilenames, isCopyFromOrTo } from './filenames.js';
 import { HeadMatches, MatchAny, TailMatches, tokenize } from './matcher.js';
 import {
+  type CatalogCandidate,
   Query_for_constraint_of_table,
   Query_for_constraint_of_table_in_schema,
   Query_for_list_of_casts,
@@ -903,8 +904,14 @@ export const COPY_TO_OPTIONS: readonly string[] = [
 
 export type RuleResult = {
   /** Matching completion candidates. */
-  candidates: string[];
+  candidates: CompletionCandidate[];
 };
+
+export type CompletionCandidate = string | CatalogCandidate;
+
+export const completionCandidateText = (
+  candidate: CompletionCandidate,
+): string => (typeof candidate === 'string' ? candidate : candidate.text);
 
 /**
  * Apply a case-insensitive prefix filter. Empty `prefix` returns the whole
@@ -1089,7 +1096,7 @@ const parseTableRef = (
  * current word's leading characters are what we're filtering candidates
  * against.
  */
-export const findCompletions = async (
+export const findCompletionCandidates = async (
   prevWords: string[],
   currentWord: string,
   ctx: CompleteContext,
@@ -1186,6 +1193,16 @@ export const findCompletions = async (
   }
 
   return await sqlRules(prevWords, currentWord, ctx, conn);
+};
+
+/** Public string-only view retained for rule tests and non-editor callers. */
+export const findCompletions = async (
+  prevWords: string[],
+  currentWord: string,
+  ctx: CompleteContext,
+): Promise<{ candidates: string[] }> => {
+  const result = await findCompletionCandidates(prevWords, currentWord, ctx);
+  return { candidates: result.candidates.map(completionCandidateText) };
 };
 
 /**
@@ -1313,7 +1330,10 @@ const multiLineSqlRules = async (
         ? split.schema
         : split.schema.toLowerCase();
       return {
-        candidates: rows.map((r) => canonicalSchema + '.' + r),
+        candidates: rows.map((r) => ({
+          ...r,
+          text: canonicalSchema + '.' + r.text,
+        })),
       };
     }
     // Unqualified: list tables that have the constraint, plus the schemas
@@ -1327,7 +1347,12 @@ const multiLineSqlRules = async (
       ),
       runCatalogQuery(conn, Query_for_list_of_schemas, currentWord),
     ]);
-    return { candidates: [...tables, ...schemas.map((s) => s + '.')] };
+    return {
+      candidates: [
+        ...tables,
+        ...schemas.map((s) => ({ ...s, text: s.text + '.' })),
+      ],
+    };
   }
 
   void conn;
@@ -2860,7 +2885,7 @@ const sqlRules = async (
 const tableCandidates = async (
   conn: Connection | null,
   word: string,
-): Promise<string[]> => {
+): Promise<CatalogCandidate[]> => {
   if (!conn) return [];
   return runCatalogQuery(conn, Query_for_list_of_tables, word);
 };
@@ -2886,7 +2911,7 @@ const completeSchemaOrRelations = async (
   conn: Connection,
   word: string,
   query: string,
-): Promise<string[]> => {
+): Promise<CatalogCandidate[]> => {
   if (word.startsWith('"')) {
     return completeQuotedRelations(conn, word, query);
   }
@@ -2906,14 +2931,20 @@ const completeSchemaOrRelations = async (
     const canonicalSchema = split.schemaWasQuoted
       ? split.schema
       : split.schema.toLowerCase();
-    return rows.map((r) => canonicalSchema + '.' + r);
+    return rows.map((r) => ({
+      ...r,
+      text: canonicalSchema + '.' + r.text,
+    }));
   }
   // Unqualified: combine relations + schemas (schemas suffixed with `.`).
   const [rels, schemas] = await Promise.all([
     runCatalogQuery(conn, query, word),
     runCatalogQuery(conn, Query_for_list_of_schemas, word),
   ]);
-  return [...rels, ...schemas.map((s) => s + '.')];
+  return [
+    ...rels,
+    ...schemas.map((s) => ({ ...s, text: s.text + '.' })),
+  ];
 };
 
 /**
@@ -2928,15 +2959,14 @@ const completeQuotedRelations = async (
   conn: Connection,
   word: string,
   query: string,
-): Promise<string[]> => {
+): Promise<CatalogCandidate[]> => {
   // Strip leading `"` (and any trailing `"` the user pre-typed).
   const inside = word.slice(1).replace(/"$/, '');
   // Use a case-sensitive raw-relname LIKE — the inside-the-quote portion
   // is taken verbatim.
   const sql = caseSensitiveRelnameVariant(query);
   if (!sql) return [];
-  const rows = await runCatalogQuery(conn, sql, inside);
-  return rows.map((name) => '"' + name + '"');
+  return runCatalogQuery(conn, sql, inside, [], 'identifier');
 };
 
 /**

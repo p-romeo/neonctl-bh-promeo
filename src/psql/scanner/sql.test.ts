@@ -635,6 +635,7 @@ describe('scanSql — result shapes', () => {
     expect(r.rest).toBe(' public.users');
     // Top-of-buffer dispatch — no buffered SQL preceded the `\`.
     expect(r.sql).toBe('');
+    expect(r.boundaryStart).toBe(0);
   });
 
   test('semicolon hands back exactly the consumed prefix', () => {
@@ -743,6 +744,7 @@ describe('scanSql — backslash after buffered SQL on same line', () => {
     expect(r.sql).toBe('SELECT 1 ');
     expect(r.cmd).toBe('watch');
     expect(r.rest).toBe('');
+    expect(r.boundaryStart).toBe('SELECT 1 '.length);
     expect(r.consumed).toBe('SELECT 1 \\watch'.length);
   });
 
