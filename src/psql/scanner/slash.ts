@@ -68,6 +68,19 @@ import { dequote } from './stringutils.js';
 const WHITESPACE = ' \t\n\r\f\v';
 const VARIABLE_CHAR_RE = /[A-Za-z0-9_\x80-\xff]/;
 
+/**
+ * A file-or-pipeline destination whose kind was selected from raw slash
+ * syntax before substitutions were expanded.
+ *
+ * `value` retains the leading `|` for pipe targets so diagnostics can echo
+ * the spelling accepted by psql. Consumers must branch on `kind`, never
+ * infer the destination type from the expanded value.
+ */
+export type FilePipeTarget = {
+  kind: 'file' | 'pipe';
+  value: string;
+};
+
 const isVarChar = (c: string | undefined): boolean =>
   c !== undefined && VARIABLE_CHAR_RE.test(c);
 
@@ -496,6 +509,28 @@ const scanOneArg = (
   }
 
   return { end: i, arg: out };
+};
+
+/**
+ * Scan the first file-or-pipeline slash argument while preserving the raw
+ * syntax decision that selected its destination kind.
+ *
+ * Only a literal `|` at the first non-whitespace source position selects a
+ * pipeline. A variable, quoted run, or backtick may expand to text beginning
+ * with `|`, but that text remains a file target.
+ */
+export const scanFilePipeArg = (
+  input: string,
+  varLookup?: (name: string) => string | undefined,
+): FilePipeTarget | null => {
+  let start = 0;
+  while (start < input.length && isWhitespace(input[start])) start++;
+  if (start >= input.length) return null;
+
+  const kind = input[start] === '|' ? 'pipe' : 'file';
+  const result = scanOneArg(input, start, 'filepipe', varLookup);
+  if (result === null) return null;
+  return { kind, value: result.arg };
 };
 
 /**

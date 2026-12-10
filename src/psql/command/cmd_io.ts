@@ -106,6 +106,7 @@ import { jsonPrinter } from '../print/json.js';
 import { latexLongtablePrinter, latexPrinter } from '../print/latex.js';
 import { troffMsPrinter } from '../print/troff.js';
 import { unalignedPrinter } from '../print/unaligned.js';
+import { scanFilePipeArg, type FilePipeTarget } from '../scanner/slash.js';
 
 import { writeErr, writeOut } from './shared.js';
 import { formatErrorReport, psqlErrorPrefix } from './cmd_meta.js';
@@ -432,18 +433,25 @@ const formatServerError = (
 };
 
 /**
+ * Test seam for observing pipeline creation without monkey-patching Node's
+ * child-process module. Production always uses the imported `spawn`.
+ */
+export const PIPE_SPAWNER: { current: typeof spawn } = { current: spawn };
+
+/**
  * Open a writable destination for `\o` / `\w` / `\g FILE` / `\g |cmd`.
  *
- * `target` of the form `|cmd` spawns `sh -c cmd` and pipes to its stdin.
- * The returned closer waits for the child to exit and resolves to its
- * status + terminating signal (if any) so callers can render
- * `wait_result_to_str`-style errors. Any other string is treated as a
- * file path; the file is truncated.
+ * Pipe targets spawn `sh -c cmd` and pipe to its stdin. The returned closer
+ * waits for the child to exit and resolves to its status + terminating signal
+ * (if any) so callers can render `wait_result_to_str`-style errors. File
+ * targets are opened as paths and truncated. The structured kind is selected
+ * by the scanner from raw syntax; this sink must not reconstruct it from the
+ * expanded value.
  */
-const openWriter = (target: string): QueryFoutEntry => {
-  if (target.startsWith('|')) {
-    const cmd = target.slice(1);
-    const child = spawn('sh', ['-c', cmd], {
+const openWriter = (target: FilePipeTarget): QueryFoutEntry => {
+  if (target.kind === 'pipe') {
+    const cmd = target.value.slice(1);
+    const child = PIPE_SPAWNER.current('sh', ['-c', cmd], {
       stdio: ['pipe', 'inherit', 'inherit'],
     });
     // Swallow EPIPE on the stdin pipe — the child may exit before we
@@ -505,8 +513,8 @@ const openWriter = (target: string): QueryFoutEntry => {
   // a follow-on server-side `COPY FROM` (Docker bind-mount on macOS) sees
   // the fully flushed file even when the next command immediately follows
   // the `\g`.
-  const fd = openSync(target, 'w');
-  const stream = createWriteStream(target, {
+  const fd = openSync(target.value, 'w');
+  const stream = createWriteStream(target.value, {
     encoding: 'utf8',
     fd,
     autoClose: false,
@@ -580,6 +588,12 @@ const openWriter = (target: string): QueryFoutEntry => {
       }),
   };
 };
+
+const writerTarget = (
+  ctx: BackslashContext,
+  input = ctx.rawArgs,
+): FilePipeTarget | null =>
+  scanFilePipeArg(input, (name) => ctx.settings.vars.get(name));
 
 /**
  * Map a Node.js errno (`err.code`) to the libc `strerror()` string
@@ -911,18 +925,18 @@ export const cmdOut: BackslashCmdSpec = {
   aliases: ['out'],
   helpKey: 'o',
   async run(ctx: BackslashContext): Promise<BackslashResult> {
-    const arg = ctx.nextArg('filepipe');
+    const target = writerTarget(ctx);
 
     // Drain any previous target first so writes flush before we rebind.
     await closeQueryFout(ctx.settings);
 
-    if (arg === null || arg.length === 0) {
+    if (target === null || target.value.length === 0) {
       // Restore default (stdout).
       return { status: 'ok' };
     }
 
     try {
-      const entry = openWriter(arg);
+      const entry = openWriter(target);
       setQueryFout(ctx.settings, entry);
       return { status: 'ok' };
     } catch (err) {
@@ -931,8 +945,8 @@ export const cmdOut: BackslashCmdSpec = {
       // no `\o:` prefix) and continue with the loop so a follow-up
       // `SELECT` still executes. Pipe spawn failures (which lack an
       // errno code) fall through to the generic `\o: <msg>` path.
-      if (!arg.startsWith('|') && isFileOpenFailure(err)) {
-        return reportFileOpenFailure(ctx, arg, err);
+      if (target.kind === 'file' && isFileOpenFailure(err)) {
+        return reportFileOpenFailure(ctx, target.value, err);
       }
       const msg = err instanceof Error ? err.message : String(err);
       return errResult(ctx, msg);
@@ -949,20 +963,20 @@ export const cmdWrite: BackslashCmdSpec = {
   aliases: ['write'],
   helpKey: 'w',
   async run(ctx: BackslashContext): Promise<BackslashResult> {
-    const arg = ctx.nextArg('filepipe');
-    if (arg === null || arg.length === 0) {
+    const target = writerTarget(ctx);
+    if (target === null || target.value.length === 0) {
       return errResult(ctx, 'missing required argument');
     }
     let entry: QueryFoutEntry;
     try {
-      entry = openWriter(arg);
+      entry = openWriter(target);
     } catch (err) {
       // Same upstream-shape pivot as `\o`: a missing / unwritable file
       // path errors out as a bare `<path>: <strerror>` line and the
       // shim keeps reading commands. Pipe spawn failures still use
       // the generic `\w: <msg>` envelope.
-      if (!arg.startsWith('|') && isFileOpenFailure(err)) {
-        return reportFileOpenFailure(ctx, arg, err);
+      if (target.kind === 'file' && isFileOpenFailure(err)) {
+        return reportFileOpenFailure(ctx, target.value, err);
       }
       const msg = err instanceof Error ? err.message : String(err);
       return errResult(ctx, msg);
@@ -1010,9 +1024,9 @@ export const cmdWrite: BackslashCmdSpec = {
       if (entry.isPipe) {
         const msg = formatChildWaitResult(result.exitCode, result.signal);
         if (msg !== null) {
-          // `arg` still has the leading `|`; emit it verbatim so the
+          // `target.value` still has the leading `|`; emit it verbatim so the
           // text reads `| program: child process exited with exit code 1`.
-          const line = `${arg}: ${msg}`;
+          const line = `${target.value}: ${msg}`;
           ctx.settings.lastErrorResult = { message: line };
           const prefix = psqlErrorPrefix(ctx.settings);
           writeErr(`${prefix}${line}\n`);
@@ -1105,7 +1119,7 @@ const runGCore = async (
   // position lands on `LINE 3` instead of `LINE 1`.
   const trimmedBuf = stripLeadingCommentsAndWS(ctx.queryBuf);
   const bufSql = trimmedBuf.trim();
-  let target: string | null;
+  let target: FilePipeTarget | null;
   let psetOverrides: { option: string; value: string }[] | null = null;
 
   // `\g (option=value ...)` — temporary pset overrides for this query
@@ -1129,9 +1143,9 @@ const runGCore = async (
     // out.txt` writes to out.txt. Previously this was dropped, so the file/pipe
     // redirect was silently ignored whenever options were present.
     const afterParen = rawTrimmed.slice(close + 1).trim();
-    target = afterParen.length > 0 ? afterParen : null;
+    target = afterParen.length > 0 ? writerTarget(ctx, afterParen) : null;
   } else {
-    target = ctx.nextArg('filepipe');
+    target = writerTarget(ctx);
   }
 
   // `\g` / `\gx` with an empty buffer re-runs the most recently submitted
@@ -1161,7 +1175,7 @@ const runGCore = async (
   // Open the one-shot writer if a target was supplied; close it on the way
   // out so the file/pipe is flushed before we return.
   let oneShot: QueryFoutEntry | null = null;
-  if (target !== null && target.length > 0) {
+  if (target !== null && target.value.length > 0) {
     try {
       oneShot = openWriter(target);
     } catch (err) {
@@ -1172,8 +1186,8 @@ const runGCore = async (
       // upstream's bare `<path>: <strerror>` shape and continue so the
       // next command in the script still executes. Pipe spawn
       // failures retain the generic `\g: <msg>` envelope.
-      if (!target.startsWith('|') && isFileOpenFailure(err)) {
-        return reportFileOpenFailure(ctx, target, err);
+      if (target.kind === 'file' && isFileOpenFailure(err)) {
+        return reportFileOpenFailure(ctx, target.value, err);
       }
       const msg = err instanceof Error ? err.message : String(err);
       return errResult(ctx, msg);
